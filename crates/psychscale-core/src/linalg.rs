@@ -1,4 +1,22 @@
 use crate::error::{PsychError, Result};
+use std::sync::OnceLock;
+
+/// Determine worker thread count for zero-dependency `std::thread::scope` parallelism.
+/// Honors `PSYCHSCALE_THREADS` environment variable if set (e.g., `PSYCHSCALE_THREADS=1`).
+#[inline]
+pub fn num_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        if let Ok(val) = std::env::var("PSYCHSCALE_THREADS")
+            && let Ok(n) = val.trim().parse::<usize>()
+        {
+            return n.clamp(1, 64);
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 16))
+            .unwrap_or(1)
+    })
+}
 
 /// Contiguous row-major dense `f64` matrix.
 #[derive(Debug, Clone, PartialEq)]
@@ -245,38 +263,38 @@ pub fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
-/// Compute symmetric cross-product `out[i, j] = scale * dot(rows[i], rows[j])`
-/// where `rows` is stored as `p` contiguous rows of length `n`, using a 4x4 register-blocked
-/// micro-kernel for optimal L1/L2 cache reuse and NEON/AVX2 auto-vectorization.
-pub fn syrk_rows_into(rows: &[f64], p: usize, n: usize, scale: f64, out: &mut [f64]) {
-    debug_assert_eq!(rows.len(), p * n);
-    debug_assert_eq!(out.len(), p * p);
-
+/// Single-threaded 4x4 register-blocked SYRK on row slice `rows[0..p]` of length `n`
+/// accumulating `out[i, j] += dot(rows[i][k_start..k_end], rows[j][k_start..k_end])` (upper triangle).
+fn syrk_rows_block_upper(
+    rows: &[f64],
+    p: usize,
+    n: usize,
+    k_start: usize,
+    k_end: usize,
+    out: &mut [f64],
+) {
     let mut i = 0;
     while i + 4 <= p {
-        let r0 = &rows[i * n..(i + 1) * n];
-        let r1 = &rows[(i + 1) * n..(i + 2) * n];
-        let r2 = &rows[(i + 2) * n..(i + 3) * n];
-        let r3 = &rows[(i + 3) * n..(i + 4) * n];
+        let r0 = &rows[i * n + k_start..i * n + k_end];
+        let r1 = &rows[(i + 1) * n + k_start..(i + 1) * n + k_end];
+        let r2 = &rows[(i + 2) * n + k_start..(i + 2) * n + k_end];
+        let r3 = &rows[(i + 3) * n + k_start..(i + 3) * n + k_end];
+        let len = k_end - k_start;
 
-        // Diagonal 4x4 block
         for a in 0..4 {
-            let ra = &rows[(i + a) * n..(i + a + 1) * n];
+            let ra = &rows[(i + a) * n + k_start..(i + a) * n + k_end];
             for b in a..4 {
-                let rb = &rows[(i + b) * n..(i + b + 1) * n];
-                let v = dot_slice(ra, rb) * scale;
-                out[(i + a) * p + (i + b)] = v;
-                out[(i + b) * p + (i + a)] = v;
+                let rb = &rows[(i + b) * n + k_start..(i + b) * n + k_end];
+                out[(i + a) * p + (i + b)] += dot_slice(ra, rb);
             }
         }
 
-        // Off-diagonal 4x4 tiles
         let mut j = i + 4;
         while j + 4 <= p {
-            let c0 = &rows[j * n..(j + 1) * n];
-            let c1 = &rows[(j + 1) * n..(j + 2) * n];
-            let c2 = &rows[(j + 2) * n..(j + 3) * n];
-            let c3 = &rows[(j + 3) * n..(j + 4) * n];
+            let c0 = &rows[j * n + k_start..j * n + k_end];
+            let c1 = &rows[(j + 1) * n + k_start..(j + 1) * n + k_end];
+            let c2 = &rows[(j + 2) * n + k_start..(j + 2) * n + k_end];
+            let c3 = &rows[(j + 3) * n + k_start..(j + 3) * n + k_end];
 
             let mut a00 = 0.0;
             let mut a01 = 0.0;
@@ -295,7 +313,7 @@ pub fn syrk_rows_into(rows: &[f64], p: usize, n: usize, scale: f64, out: &mut [f
             let mut a32 = 0.0;
             let mut a33 = 0.0;
 
-            for k in 0..n {
+            for k in 0..len {
                 let x0 = r0[k];
                 let x1 = r1[k];
                 let x2 = r2[k];
@@ -322,49 +340,112 @@ pub fn syrk_rows_into(rows: &[f64], p: usize, n: usize, scale: f64, out: &mut [f
                 a33 += x3 * y3;
             }
 
-            let vals = [
-                [a00 * scale, a01 * scale, a02 * scale, a03 * scale],
-                [a10 * scale, a11 * scale, a12 * scale, a13 * scale],
-                [a20 * scale, a21 * scale, a22 * scale, a23 * scale],
-                [a30 * scale, a31 * scale, a32 * scale, a33 * scale],
-            ];
-            for a in 0..4 {
-                for b in 0..4 {
-                    let v = vals[a][b];
-                    out[(i + a) * p + (j + b)] = v;
-                    out[(j + b) * p + (i + a)] = v;
-                }
-            }
+            out[i * p + j] += a00;
+            out[i * p + j + 1] += a01;
+            out[i * p + j + 2] += a02;
+            out[i * p + j + 3] += a03;
+            out[(i + 1) * p + j] += a10;
+            out[(i + 1) * p + j + 1] += a11;
+            out[(i + 1) * p + j + 2] += a12;
+            out[(i + 1) * p + j + 3] += a13;
+            out[(i + 2) * p + j] += a20;
+            out[(i + 2) * p + j + 1] += a21;
+            out[(i + 2) * p + j + 2] += a22;
+            out[(i + 2) * p + j + 3] += a23;
+            out[(i + 3) * p + j] += a30;
+            out[(i + 3) * p + j + 1] += a31;
+            out[(i + 3) * p + j + 2] += a32;
+            out[(i + 3) * p + j + 3] += a33;
             j += 4;
         }
         while j < p {
-            let cj = &rows[j * n..(j + 1) * n];
-            let v0 = dot_slice(r0, cj) * scale;
-            let v1 = dot_slice(r1, cj) * scale;
-            let v2 = dot_slice(r2, cj) * scale;
-            let v3 = dot_slice(r3, cj) * scale;
-            out[i * p + j] = v0;
-            out[j * p + i] = v0;
-            out[(i + 1) * p + j] = v1;
-            out[j * p + (i + 1)] = v1;
-            out[(i + 2) * p + j] = v2;
-            out[j * p + (i + 2)] = v2;
-            out[(i + 3) * p + j] = v3;
-            out[j * p + (i + 3)] = v3;
+            let cj = &rows[j * n + k_start..j * n + k_end];
+            out[i * p + j] += dot_slice(r0, cj);
+            out[(i + 1) * p + j] += dot_slice(r1, cj);
+            out[(i + 2) * p + j] += dot_slice(r2, cj);
+            out[(i + 3) * p + j] += dot_slice(r3, cj);
             j += 1;
         }
         i += 4;
     }
 
     while i < p {
-        let ri = &rows[i * n..(i + 1) * n];
+        let ri = &rows[i * n + k_start..i * n + k_end];
         for j in i..p {
-            let rj = &rows[j * n..(j + 1) * n];
-            let v = dot_slice(ri, rj) * scale;
+            let rj = &rows[j * n + k_start..j * n + k_end];
+            out[i * p + j] += dot_slice(ri, rj);
+        }
+        i += 1;
+    }
+}
+
+/// Compute symmetric cross-product `out[i, j] = scale * dot(rows[i], rows[j])`
+/// where `rows` is stored as `p` contiguous rows of length `n`, using a 4x4 register-blocked
+/// micro-kernel with cache blocking and zero-dependency `std::thread::scope` parallelism.
+pub fn syrk_rows_into(rows: &[f64], p: usize, n: usize, scale: f64, out: &mut [f64]) {
+    debug_assert_eq!(rows.len(), p * n);
+    debug_assert_eq!(out.len(), p * p);
+
+    let threads = num_threads();
+    let flops = p * p * n;
+
+    if threads > 1 && flops >= 2_000_000 && n >= 1024 {
+        // Partition the `n` dimension across threads with L1/L2 cache blocking (B_K = 2048)
+        let n_chunks = threads.min(n / 512).max(1);
+        let chunk = n.div_ceil(n_chunks);
+        let mut partials: Vec<Vec<f64>> = (0..n_chunks).map(|_| vec![0.0; p * p]).collect();
+        std::thread::scope(|s| {
+            for (t_idx, part) in partials.iter_mut().enumerate() {
+                let start = t_idx * chunk;
+                let end = (start + chunk).min(n);
+                if start >= end {
+                    continue;
+                }
+                s.spawn(move || {
+                    const BK: usize = 2048;
+                    let mut ks = start;
+                    while ks < end {
+                        let ke = (ks + BK).min(end);
+                        syrk_rows_block_upper(rows, p, n, ks, ke, part);
+                        ks = ke;
+                    }
+                });
+            }
+        });
+        out.fill(0.0);
+        for part in &partials {
+            for i in 0..p {
+                for j in i..p {
+                    out[i * p + j] += part[i * p + j];
+                }
+            }
+        }
+        for i in 0..p {
+            out[i * p + i] *= scale;
+            for j in (i + 1)..p {
+                let v = out[i * p + j] * scale;
+                out[i * p + j] = v;
+                out[j * p + i] = v;
+            }
+        }
+        return;
+    }
+
+    out.fill(0.0);
+    const BK: usize = 2048;
+    let mut ks = 0;
+    while ks < n {
+        let ke = (ks + BK).min(n);
+        syrk_rows_block_upper(rows, p, n, ks, ke, out);
+        ks = ke;
+    }
+    for i in 0..p {
+        out[i * p + i] *= scale;
+        for j in (i + 1)..p {
+            let v = out[i * p + j] * scale;
             out[i * p + j] = v;
             out[j * p + i] = v;
         }
-        i += 1;
     }
 }
 
@@ -1064,6 +1145,307 @@ pub fn polar_orthogonal(x: &Matrix) -> Result<Matrix> {
 
     // U * V^T
     u.matmul_t(&v)
+}
+
+/// Column-pivoted Householder QR decomposition `A * P = Q * R` (`A` is `m x n`, `m >= n`).
+#[derive(Debug, Clone)]
+pub struct PivotedQr {
+    pub q: Matrix,
+    pub r: Matrix,
+    /// Column permutation vector (`perm[j]` is original column index placed at position `j`).
+    pub perm: Vec<usize>,
+    /// Numerical rank determined at relative threshold `tol`.
+    pub rank: usize,
+}
+
+/// Compute column-pivoted Householder QR decomposition for rank-deficient / collinear systems.
+pub fn pivoted_qr(a: &Matrix, tol: f64) -> Result<PivotedQr> {
+    a.check_finite()?;
+    let m = a.nrows;
+    let n = a.ncols;
+    let k_max = m.min(n);
+
+    let mut r = a.clone();
+    let mut q = Matrix::identity(m);
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut col_norms: Vec<f64> = (0..n)
+        .map(|j| (0..m).map(|i| r.get(i, j).powi(2)).sum::<f64>())
+        .collect();
+
+    for k in 0..k_max {
+        // Select column >= k with maximum remaining Euclidean norm
+        let mut piv = k;
+        let mut best_norm = col_norms[k];
+        for j in (k + 1)..n {
+            if col_norms[j] > best_norm {
+                best_norm = col_norms[j];
+                piv = j;
+            }
+        }
+        if piv != k {
+            perm.swap(k, piv);
+            col_norms.swap(k, piv);
+            for i in 0..m {
+                let tmp = r.get(i, k);
+                r.set(i, k, r.get(i, piv));
+                r.set(i, piv, tmp);
+            }
+        }
+
+        // Householder reflector for column k, rows k..m
+        let mut norm2 = 0.0;
+        for i in k..m {
+            let v = r.get(i, k);
+            norm2 += v * v;
+        }
+        let norm = norm2.sqrt();
+        if norm <= 1e-15 {
+            continue;
+        }
+        let x0 = r.get(k, k);
+        let alpha = if x0 >= 0.0 { -norm } else { norm };
+        let mut v = vec![0.0; m - k];
+        v[0] = x0 - alpha;
+        for i in (k + 1)..m {
+            v[i - k] = r.get(i, k);
+        }
+        let v_norm2: f64 = v.iter().map(|&x| x * x).sum();
+        if v_norm2 <= 1e-30 {
+            continue;
+        }
+        let beta = 2.0 / v_norm2;
+
+        // Apply reflector to R[k..m, k..n]
+        for j in k..n {
+            let mut dot = 0.0;
+            for i in k..m {
+                dot += v[i - k] * r.get(i, j);
+            }
+            let scale = beta * dot;
+            for i in k..m {
+                r.set(i, j, r.get(i, j) - scale * v[i - k]);
+            }
+        }
+        // Apply reflector to Q[:, k..m] from right: Q <- Q * (I - beta v v^T)
+        for i in 0..m {
+            let mut dot = 0.0;
+            for j in k..m {
+                dot += q.get(i, j) * v[j - k];
+            }
+            let scale = beta * dot;
+            for j in k..m {
+                q.set(i, j, q.get(i, j) - scale * v[j - k]);
+            }
+        }
+        // Recompute remaining column norms accurately
+        for j in (k + 1)..n {
+            let mut s2 = 0.0;
+            for i in (k + 1)..m {
+                let val = r.get(i, j);
+                s2 += val * val;
+            }
+            col_norms[j] = s2;
+        }
+    }
+
+    let r00 = r.get(0, 0).abs();
+    let cutoff = tol * r00.max(1.0);
+    let mut rank = 0usize;
+    for k in 0..k_max {
+        if r.get(k, k).abs() > cutoff {
+            rank += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Extract thin Q (m x k_max) and R (k_max x n)
+    let mut q_thin = Matrix::zeros(m, k_max);
+    for i in 0..m {
+        for j in 0..k_max {
+            q_thin.set(i, j, q.get(i, j));
+        }
+    }
+    let mut r_thin = Matrix::zeros(k_max, n);
+    for i in 0..k_max {
+        for j in i..n {
+            r_thin.set(i, j, r.get(i, j));
+        }
+    }
+
+    Ok(PivotedQr {
+        q: q_thin,
+        r: r_thin,
+        perm,
+        rank,
+    })
+}
+
+/// Rank-revealing least-squares solver `min ||A X - B||_F` via column-pivoted QR.
+/// Sets dependent columns to zero cleanly instead of failing on singular/collinear matrices.
+pub fn pivoted_qr_solve_ls(a: &Matrix, b: &Matrix, tol: f64) -> Result<Matrix> {
+    if a.nrows != b.nrows {
+        return Err(PsychError::InvalidDimensions(format!(
+            "pivoted_qr_solve_ls mismatch: A={}x{}, B={}x{}",
+            a.nrows, a.ncols, b.nrows, b.ncols
+        )));
+    }
+    let qr = pivoted_qr(a, tol)?;
+    let n = a.ncols;
+    let nrhs = b.ncols;
+    let qtb = qr.q.t_matmul(b)?;
+
+    let mut x_perm = Matrix::zeros(n, nrhs);
+    for i in (0..qr.rank).rev() {
+        let diag = qr.r.get(i, i);
+        for j in 0..nrhs {
+            let mut sum = qtb.get(i, j);
+            for k in (i + 1)..qr.rank {
+                sum -= qr.r.get(i, k) * x_perm.get(k, j);
+            }
+            x_perm.set(i, j, sum / diag);
+        }
+    }
+
+    let mut x = Matrix::zeros(n, nrhs);
+    for (p_idx, &orig_col) in qr.perm.iter().enumerate() {
+        for j in 0..nrhs {
+            x.set(orig_col, j, x_perm.get(p_idx, j));
+        }
+    }
+    Ok(x)
+}
+
+/// Thin Singular Value Decomposition `A = U * diag(s) * V^T` via one-sided Jacobi SVD.
+#[derive(Debug, Clone)]
+pub struct SvdResult {
+    pub u: Matrix,
+    pub s: Vec<f64>,
+    pub vt: Matrix,
+    pub rank: usize,
+}
+
+/// Compute thin SVD of an `m x n` matrix (`m >= n`) via one-sided Jacobi rotations.
+pub fn svd_thin(a: &Matrix, tol: f64) -> Result<SvdResult> {
+    a.check_finite()?;
+    let m = a.nrows;
+    let n = a.ncols;
+    if m < n {
+        // Compute SVD of A^T and swap U / V
+        let at = a.transpose();
+        let svd_t = svd_thin(&at, tol)?;
+        return Ok(SvdResult {
+            u: svd_t.vt.transpose(),
+            s: svd_t.s,
+            vt: svd_t.u.transpose(),
+            rank: svd_t.rank,
+        });
+    }
+
+    let mut b = a.clone();
+    let mut v = Matrix::identity(n);
+    for _sweep in 0..80 {
+        let mut converged = true;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let mut alpha = 0.0;
+                let mut beta = 0.0;
+                let mut gamma = 0.0;
+                for i in 0..m {
+                    let bp = b.get(i, p);
+                    let bq = b.get(i, q);
+                    alpha += bp * bp;
+                    beta += bq * bq;
+                    gamma += bp * bq;
+                }
+                if gamma.abs() <= 1e-14 * (alpha * beta).sqrt().max(1e-30) {
+                    continue;
+                }
+                converged = false;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+
+                for i in 0..m {
+                    let bp = b.get(i, p);
+                    let bq = b.get(i, q);
+                    b.set(i, p, c * bp - s * bq);
+                    b.set(i, q, s * bp + c * bq);
+                }
+                for i in 0..n {
+                    let vp = v.get(i, p);
+                    let vq = v.get(i, q);
+                    v.set(i, p, c * vp - s * vq);
+                    v.set(i, q, s * vp + c * vq);
+                }
+            }
+        }
+        if converged {
+            break;
+        }
+    }
+
+    let mut norms: Vec<(usize, f64)> = (0..n)
+        .map(|j| {
+            let s2: f64 = (0..m).map(|i| b.get(i, j).powi(2)).sum();
+            (j, s2.sqrt())
+        })
+        .collect();
+    norms.sort_by(|x, y| y.1.total_cmp(&x.1));
+
+    let max_s = norms.first().map(|x| x.1).unwrap_or(0.0);
+    let cutoff = tol * max_s.max(1.0);
+    let mut s = Vec::with_capacity(n);
+    let mut u = Matrix::zeros(m, n);
+    let mut vt = Matrix::zeros(n, n);
+    let mut rank = 0usize;
+
+    for (new_k, &(old_k, sig)) in norms.iter().enumerate() {
+        s.push(sig);
+        if sig > cutoff {
+            rank += 1;
+            let inv_s = 1.0 / sig;
+            for i in 0..m {
+                u.set(i, new_k, b.get(i, old_k) * inv_s);
+            }
+        }
+        for j in 0..n {
+            vt.set(new_k, j, v.get(j, old_k));
+        }
+    }
+
+    Ok(SvdResult { u, s, vt, rank })
+}
+
+/// Moore-Penrose pseudoinverse `A^+ = V * S^+ * U^T` via thin SVD.
+pub fn svd_pinv(a: &Matrix, tol: f64) -> Result<(Matrix, usize)> {
+    let svd = svd_thin(a, tol)?;
+    let n = a.ncols;
+    let m = a.nrows;
+    let k = svd.s.len();
+    let max_s = svd.s.first().copied().unwrap_or(0.0);
+    let cutoff = tol * max_s.max(1.0);
+
+    // Compute V * S^+ (n x k) then multiply by U^T (k x m)
+    let mut v_sp = Matrix::zeros(n, k);
+    for r in 0..k {
+        if svd.s[r] > cutoff {
+            let inv_s = 1.0 / svd.s[r];
+            for i in 0..n {
+                v_sp.set(i, r, svd.vt.get(r, i) * inv_s);
+            }
+        }
+    }
+    let pinv = v_sp.matmul_t(&svd.u)?;
+    debug_assert_eq!(pinv.nrows, n);
+    debug_assert_eq!(pinv.ncols, m);
+    Ok((pinv, svd.rank))
+}
+
+/// Numerical rank of a general matrix `A` via thin SVD at relative tolerance `tol`.
+pub fn matrix_rank(a: &Matrix, tol: f64) -> Result<usize> {
+    Ok(svd_thin(a, tol)?.rank)
 }
 
 #[cfg(test)]

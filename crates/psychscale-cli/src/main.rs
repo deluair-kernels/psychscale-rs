@@ -1,78 +1,23 @@
 use psychscale_core::*;
 use std::env;
-use std::fs;
 use std::process;
 
 fn print_usage() {
     eprintln!(
         "psychscale — Classical Test Theory, EFA & Inter-Rater Reliability CLI\n\n\
 Usage:\n\
-  psychscale corr <csv> [--method pearson|spearman|polychoric] [--smooth]\n\
-  psychscale adequacy <csv> [--corr pearson|spearman|polychoric]\n\
-  psychscale parallel <csv> [--iter 1000] [--mode wishart|permutation] [--target pca|fa] [--seed 42]\n\
-  psychscale map <csv> [--corr pearson|spearman|polychoric]\n\
-  psychscale efa <csv> --factors <m> [--method pca|paf|ml|uls|gls] [--rotate none|varimax|quartimax|equamax|oblimin|promax|geomin] [--corr pearson|spearman|polychoric]\n\
-  psychscale reliability <csv> [--omega-factors 3] [--conf 0.95]\n\
-  psychscale icc <csv> [--conf 0.95]\n\
-  psychscale krippendorff <csv> [--level nominal|ordinal|interval|ratio]\n\
-  psychscale fleiss <csv>\n\n\
-All CSV files are numeric with optional header row (auto-detected). Missing cells in `krippendorff` may be blank or `NA`/`NaN`."
+  psychscale corr <csv|json> [--method pearson|spearman|polychoric] [--missing listwise|pairwise] [--cols c1,c2,...] [--smooth]\n\
+  psychscale adequacy <csv|json> [--corr pearson|spearman|polychoric] [--corr-matrix] [--n-obs N] [--missing listwise|pairwise] [--cols c1,c2,...]\n\
+  psychscale parallel <csv|json> [--iter 1000] [--mode wishart|permutation] [--target pca|fa] [--seed 42] [--corr-matrix] [--n-obs N] [--cols c1,c2,...]\n\
+  psychscale map <csv|json> [--corr pearson|spearman|polychoric] [--corr-matrix] [--missing listwise|pairwise] [--cols c1,c2,...]\n\
+  psychscale efa <csv|json> --factors <m> [--method pca|paf|ml|uls|gls] [--rotate none|varimax|quartimax|equamax|oblimin|promax|geomin] [--corr pearson|spearman|polychoric] [--corr-matrix] [--n-obs N] [--missing listwise|pairwise] [--cols c1,c2,...]\n\
+  psychscale reliability <csv|json> [--omega-factors 3] [--conf 0.95] [--bootstrap B] [--cols c1,c2,...]\n\
+  psychscale icc <csv|json> [--conf 0.95] [--cols c1,c2,...]\n\
+  psychscale krippendorff <csv|json> [--level nominal|ordinal|interval|ratio] [--cols c1,c2,...]\n\
+  psychscale fleiss <csv|json> [--cols c1,c2,...]\n\n\
+Supports RFC-4180 CSV (quoted strings, header auto-detection, --cols selection) and JSON 2D matrices.\n\
+Missing values (blank, NA, NaN, null, Stata `.`/`.a`..`.z`) are handled natively via listwise or pairwise deletion."
     );
-}
-
-fn read_csv_matrix(path: &str) -> std::result::Result<Matrix, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    let mut rows: Vec<Vec<f64>> = Vec::new();
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        let parsed: std::result::Result<Vec<f64>, _> = parts.iter().map(|s| s.parse::<f64>()).collect();
-        match parsed {
-            Ok(vals) => rows.push(vals),
-            Err(_) if line_idx == 0 => continue, // skip header row
-            Err(e) => return Err(format!("CSV parse error at line {}: {e}", line_idx + 1)),
-        }
-    }
-    Matrix::from_rows(&rows).map_err(|e| e.to_string())
-}
-
-fn read_csv_optional(path: &str) -> std::result::Result<Vec<Vec<Option<f64>>>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    let mut rows: Vec<Vec<Option<f64>>> = Vec::new();
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        let mut row = Vec::with_capacity(parts.len());
-        let mut parse_failed = false;
-        for s in &parts {
-            if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("nan") {
-                row.push(None);
-            } else if let Ok(v) = s.parse::<f64>() {
-                if v.is_nan() {
-                    row.push(None);
-                } else {
-                    row.push(Some(v));
-                }
-            } else {
-                parse_failed = true;
-                break;
-            }
-        }
-        if parse_failed {
-            if line_idx == 0 {
-                continue;
-            }
-            return Err(format!("CSV parse error at line {}", line_idx + 1));
-        }
-        rows.push(row);
-    }
-    Ok(rows)
 }
 
 fn get_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -88,18 +33,73 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn compute_corr(data: &Matrix, method: &str, smooth: bool) -> std::result::Result<Matrix, String> {
+fn parse_missing(rest: &[String]) -> std::result::Result<MissingHandling, String> {
+    match get_flag(rest, "--missing").unwrap_or("listwise") {
+        "listwise" => Ok(MissingHandling::Listwise),
+        "pairwise" => Ok(MissingHandling::Pairwise),
+        other => Err(format!("unknown --missing mode: {other} (expected listwise|pairwise)")),
+    }
+}
+
+fn load_table(path: &str, rest: &[String]) -> std::result::Result<DataTable, String> {
+    let cols_owned: Vec<String> = match get_flag(rest, "--cols") {
+        Some(spec) => spec
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let cols_refs: Vec<&str> = cols_owned.iter().map(|s| s.as_str()).collect();
+    let sel = if cols_refs.is_empty() {
+        None
+    } else {
+        Some(cols_refs.as_slice())
+    };
+    if path.ends_with(".json") {
+        DataTable::from_json_file(path).map_err(|e| e.to_string())
+    } else {
+        DataTable::from_csv_file(path, sel).map_err(|e| e.to_string())
+    }
+}
+
+fn compute_corr_from_table(
+    dt: &DataTable,
+    method: &str,
+    missing: MissingHandling,
+    smooth: bool,
+) -> std::result::Result<(Matrix, usize, Option<usize>), String> {
+    let raw = dt.to_matrix_raw().map_err(|e| e.to_string())?;
     match method {
-        "pearson" => pearson_correlation(data).map_err(|e| e.to_string()),
-        "spearman" => spearman_correlation(data).map_err(|e| e.to_string()),
+        "pearson" => {
+            let res = pearson_correlation_missing(&raw, missing).map_err(|e| e.to_string())?;
+            Ok((res.correlation, res.min_n, res.n_dropped_listwise))
+        }
+        "spearman" => {
+            let res = spearman_correlation_missing(&raw, missing).map_err(|e| e.to_string())?;
+            Ok((res.correlation, res.min_n, res.n_dropped_listwise))
+        }
         "polychoric" => {
             let mut opts = PolychoricOptions::default();
             opts.smooth_non_pd = smooth;
-            polychoric_correlation(data, opts)
-                .map(|r| r.correlation)
-                .map_err(|e| e.to_string())
+            let res = polychoric_correlation_missing(&raw, missing, opts)
+                .map_err(|e| e.to_string())?;
+            let (eff_n, dropped) = if missing == MissingHandling::Listwise {
+                let (clean, d) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
+                (clean.nrows, Some(d))
+            } else {
+                (dt.nrows, None)
+            };
+            Ok((res.correlation, eff_n, dropped))
         }
         other => Err(format!("unknown correlation method: {other}")),
+    }
+}
+
+fn fmt_opt_f64(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x:.6}"),
+        _ => "null".to_string(),
     }
 }
 
@@ -125,6 +125,11 @@ fn fmt_mat(m: &Matrix) -> String {
     format!("[\n    {}\n  ]", rows.join(",\n    "))
 }
 
+fn fmt_headers(h: &[String]) -> String {
+    let items: Vec<String> = h.iter().map(|s| format!("\"{}\"", s.replace('"', "\\\""))).collect();
+    format!("[{}]", items.join(", "))
+}
+
 fn run() -> std::result::Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 || args[1] == "-h" || args[1] == "--help" {
@@ -135,40 +140,57 @@ fn run() -> std::result::Result<(), String> {
         return Ok(());
     }
     let cmd = args[1].as_str();
-    let csv_path = args[2].as_str();
+    let input_path = args[2].as_str();
     let rest = &args[3..];
 
     match cmd {
         "corr" => {
-            let data = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
             let method = get_flag(rest, "--method").unwrap_or("pearson");
+            let missing = parse_missing(rest)?;
             let smooth = has_flag(rest, "--smooth");
-            let r = compute_corr(&data, method, smooth)?;
+            let (r, eff_n, dropped) = compute_corr_from_table(&dt, method, missing, smooth)?;
             println!(
-                "{{\n  \"method\": \"{method}\",\n  \"n_obs\": {},\n  \"n_items\": {},\n  \"matrix\": {}\n}}",
-                data.nrows,
-                data.ncols,
+                "{{\n  \"method\": \"{method}\",\n  \"missing\": \"{}\",\n  \"n_obs\": {eff_n},\n  \"n_dropped\": {},\n  \"n_items\": {},\n  \"columns\": {},\n  \"matrix\": {}\n}}",
+                if missing == MissingHandling::Listwise { "listwise" } else { "pairwise" },
+                dropped.map(|d| d.to_string()).unwrap_or_else(|| "null".into()),
+                dt.ncols,
+                fmt_headers(&dt.headers),
                 fmt_mat(&r)
             );
         }
         "adequacy" => {
-            let data = read_csv_matrix(csv_path)?;
-            let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
-            let r = compute_corr(&data, corr_method, true)?;
+            let dt = load_table(input_path, rest)?;
+            let (r, n_obs) = if has_flag(rest, "--corr-matrix") {
+                let (m, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
+                let n: usize = get_flag(rest, "--n-obs")
+                    .ok_or("--corr-matrix requires --n-obs <N> for Bartlett's test")?
+                    .parse()
+                    .map_err(|_| "invalid --n-obs")?;
+                (m, n)
+            } else {
+                let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
+                let missing = parse_missing(rest)?;
+                let (m, eff_n, _) = compute_corr_from_table(&dt, corr_method, missing, true)?;
+                (m, eff_n)
+            };
             let k = kmo(&r).map_err(|e| e.to_string())?;
-            let b = bartlett_sphericity(&r, data.nrows).map_err(|e| e.to_string())?;
+            let b = bartlett_sphericity(&r, n_obs).map_err(|e| e.to_string())?;
             println!(
-                "{{\n  \"kmo_overall\": {:.6},\n  \"kmo_rating\": \"{}\",\n  \"per_item_msa\": {},\n  \"bartlett_chi_square\": {:.6},\n  \"bartlett_df\": {},\n  \"bartlett_p_value\": {:.6e}\n}}",
+                "{{\n  \"n_obs\": {n_obs},\n  \"kmo_overall\": {:.6},\n  \"kmo_rating\": \"{}\",\n  \"used_pseudoinverse\": {},\n  \"per_item_msa\": {},\n  \"bartlett_chi_square\": {:.6},\n  \"bartlett_df\": {},\n  \"bartlett_p_value\": {:.6e},\n  \"bartlett_is_singular\": {},\n  \"effective_rank\": {}\n}}",
                 k.overall,
                 k.rating.as_str(),
+                k.used_pseudoinverse,
                 fmt_vec(&k.per_item_msa),
                 b.chi_square,
                 b.df,
-                b.p_value
+                b.p_value,
+                b.is_singular,
+                b.effective_rank
             );
         }
         "parallel" => {
-            let data = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
             let n_iter: usize = get_flag(rest, "--iter")
                 .unwrap_or("1000")
                 .parse()
@@ -187,17 +209,24 @@ fn run() -> std::result::Result<(), String> {
                 "fa" => ParallelTarget::FactorAnalysis,
                 other => return Err(format!("unknown --target: {other}")),
             };
-            let res = horn_parallel_analysis(
-                &data,
-                ParallelOptions {
-                    n_iter,
-                    seed,
-                    mode,
-                    target,
-                    ..ParallelOptions::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
+            let opts = ParallelOptions {
+                n_iter,
+                seed,
+                mode,
+                target,
+                ..ParallelOptions::default()
+            };
+            let res = if has_flag(rest, "--corr-matrix") {
+                let (r, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
+                let n_obs: usize = get_flag(rest, "--n-obs")
+                    .ok_or("--corr-matrix requires --n-obs <N>")?
+                    .parse()
+                    .map_err(|_| "invalid --n-obs")?;
+                horn_parallel_from_corr(&r, n_obs, opts).map_err(|e| e.to_string())?
+            } else {
+                let (data, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
+                horn_parallel_analysis(&data, opts).map_err(|e| e.to_string())?
+            };
             println!(
                 "{{\n  \"n_iter\": {},\n  \"n_retain_mean\": {},\n  \"n_retain_percentile\": {},\n  \"observed_eigenvalues\": {},\n  \"mean_random_eigenvalues\": {},\n  \"p95_random_eigenvalues\": {}\n}}",
                 res.n_iter,
@@ -209,9 +238,14 @@ fn run() -> std::result::Result<(), String> {
             );
         }
         "map" => {
-            let data = read_csv_matrix(csv_path)?;
-            let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
-            let r = compute_corr(&data, corr_method, true)?;
+            let dt = load_table(input_path, rest)?;
+            let r = if has_flag(rest, "--corr-matrix") {
+                dt.to_matrix_listwise().map_err(|e| e.to_string())?.0
+            } else {
+                let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
+                let missing = parse_missing(rest)?;
+                compute_corr_from_table(&dt, corr_method, missing, true)?.0
+            };
             let res = velicer_map(&r).map_err(|e| e.to_string())?;
             println!(
                 "{{\n  \"n_factors_map2\": {},\n  \"n_factors_map4\": {},\n  \"map_squared\": {},\n  \"map_fourth\": {}\n}}",
@@ -222,7 +256,7 @@ fn run() -> std::result::Result<(), String> {
             );
         }
         "efa" => {
-            let data = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
             let m: usize = get_flag(rest, "--factors")
                 .ok_or("missing required --factors <m>")?
                 .parse()
@@ -249,26 +283,45 @@ fn run() -> std::result::Result<(), String> {
                 },
                 other => return Err(format!("unknown --rotate: {other}")),
             };
-            let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
-            let r = compute_corr(&data, corr_method, true)?;
+            let (r, n_obs_opt, dropped) = if has_flag(rest, "--corr-matrix") {
+                let (mat, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
+                let n_obs = match get_flag(rest, "--n-obs") {
+                    Some(v) => Some(v.parse::<usize>().map_err(|_| "invalid --n-obs")?),
+                    None => None,
+                };
+                (mat, n_obs, None)
+            } else {
+                let corr_method = get_flag(rest, "--corr").unwrap_or("pearson");
+                let missing = parse_missing(rest)?;
+                let (mat, eff_n, d) = compute_corr_from_table(&dt, corr_method, missing, true)?;
+                (mat, Some(eff_n), d)
+            };
             let res = efa_from_corr(
                 &r,
                 EfaOptions {
                     n_factors: m,
                     extraction,
                     rotation,
-                    n_obs: Some(data.nrows),
+                    n_obs: n_obs_opt,
                     ..EfaOptions::default()
                 },
             )
             .map_err(|e| e.to_string())?;
             println!(
-                "{{\n  \"converged\": {},\n  \"iterations\": {},\n  \"has_heywood\": {},\n  \"rmsr\": {:.6},\n  \"fit_off_diagonal\": {:.6},\n  \"ss_loadings\": {},\n  \"proportion_variance\": {},\n  \"communalities\": {},\n  \"uniquenesses\": {},\n  \"pattern\": {},\n  \"phi\": {}\n}}",
+                "{{\n  \"n_obs\": {},\n  \"n_dropped\": {},\n  \"columns\": {},\n  \"converged\": {},\n  \"iterations\": {},\n  \"has_heywood\": {},\n  \"rmsr\": {:.6},\n  \"fit_off_diagonal\": {:.6},\n  \"chi_square\": {},\n  \"tli\": {},\n  \"cfi\": {},\n  \"rmsea\": {},\n  \"bic\": {},\n  \"ss_loadings\": {},\n  \"proportion_variance\": {},\n  \"communalities\": {},\n  \"uniquenesses\": {},\n  \"pattern\": {},\n  \"phi\": {}\n}}",
+                n_obs_opt.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+                dropped.map(|d| d.to_string()).unwrap_or_else(|| "null".into()),
+                fmt_headers(&dt.headers),
                 res.converged,
                 res.iterations,
                 res.has_heywood,
                 res.fit.rmsr,
                 res.fit.fit_off_diagonal,
+                fmt_opt_f64(res.fit.chi_square),
+                fmt_opt_f64(res.fit.tli),
+                fmt_opt_f64(res.fit.cfi),
+                fmt_opt_f64(res.fit.rmsea),
+                fmt_opt_f64(res.fit.bic),
                 fmt_vec(&res.ss_loadings),
                 fmt_vec(&res.proportion_variance),
                 fmt_vec(&res.communalities),
@@ -278,7 +331,8 @@ fn run() -> std::result::Result<(), String> {
             );
         }
         "reliability" => {
-            let data = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
+            let (data, dropped) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
             let conf: f64 = get_flag(rest, "--conf")
                 .unwrap_or("0.95")
                 .parse()
@@ -287,6 +341,11 @@ fn run() -> std::result::Result<(), String> {
                 .unwrap_or("3")
                 .parse()
                 .map_err(|_| "invalid --omega-factors")?;
+            let boot_b: usize = get_flag(rest, "--bootstrap")
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| "invalid --bootstrap")?;
+
             let alpha = cronbach_alpha(&data, conf).map_err(|e| e.to_string())?;
             let gutt = guttman_lambdas(&data).map_err(|e| e.to_string())?;
             let r = pearson_correlation(&data).map_err(|e| e.to_string())?;
@@ -298,8 +357,20 @@ fn run() -> std::result::Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
+            let boot_json = if boot_b >= 20 {
+                let b = bootstrap_cronbach_alpha(&data, conf, boot_b, 42)
+                    .map_err(|e| e.to_string())?;
+                format!(
+                    ",\n  \"bootstrap_alpha_se\": {:.6},\n  \"bootstrap_alpha_ci_bc\": [{:.6}, {:.6}]",
+                    b.se, b.ci_lower_bc, b.ci_upper_bc
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{{\n  \"cronbach_alpha_raw\": {:.6},\n  \"cronbach_alpha_std\": {:.6},\n  \"feldt_ci_lower\": {:.6},\n  \"feldt_ci_upper\": {:.6},\n  \"omega_h\": {:.6},\n  \"omega_t\": {:.6},\n  \"guttman_lambda1\": {:.6},\n  \"guttman_lambda2\": {:.6},\n  \"guttman_lambda3\": {:.6},\n  \"guttman_lambda4\": {:.6},\n  \"guttman_lambda5\": {:.6},\n  \"guttman_lambda6\": {:.6}\n}}",
+                "{{\n  \"n_obs\": {},\n  \"n_dropped\": {dropped},\n  \"n_items\": {},\n  \"cronbach_alpha_raw\": {:.6},\n  \"cronbach_alpha_std\": {:.6},\n  \"feldt_ci_lower\": {:.6},\n  \"feldt_ci_upper\": {:.6},\n  \"omega_h\": {:.6},\n  \"omega_t\": {:.6},\n  \"guttman_lambda1\": {:.6},\n  \"guttman_lambda2\": {:.6},\n  \"guttman_lambda3\": {:.6},\n  \"guttman_lambda4\": {:.6},\n  \"guttman_lambda5\": {:.6},\n  \"guttman_lambda6\": {:.6}{boot_json}\n}}",
+                alpha.n_obs,
+                alpha.n_items,
                 alpha.raw_alpha,
                 alpha.standardized_alpha,
                 alpha.feldt_ci_lower,
@@ -315,7 +386,8 @@ fn run() -> std::result::Result<(), String> {
             );
         }
         "icc" => {
-            let data = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
+            let (data, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
             let conf: f64 = get_flag(rest, "--conf")
                 .unwrap_or("0.95")
                 .parse()
@@ -340,7 +412,8 @@ fn run() -> std::result::Result<(), String> {
             println!("}}");
         }
         "krippendorff" => {
-            let units = read_csv_optional(csv_path)?;
+            let dt = load_table(input_path, rest)?;
+            let units = dt.to_optional_rows();
             let level = match get_flag(rest, "--level").unwrap_or("nominal") {
                 "nominal" => MetricLevel::Nominal,
                 "ordinal" => MetricLevel::Ordinal,
@@ -351,11 +424,16 @@ fn run() -> std::result::Result<(), String> {
             let res = krippendorff_alpha(&units, level).map_err(|e| e.to_string())?;
             println!(
                 "{{\n  \"alpha\": {:.6},\n  \"observed_disagreement\": {:.6},\n  \"expected_disagreement\": {:.6},\n  \"n_pairable_units\": {},\n  \"n_pairable_values\": {}\n}}",
-                res.alpha, res.observed_disagreement, res.expected_disagreement, res.n_pairable_units, res.n_pairable_values
+                res.alpha,
+                res.observed_disagreement,
+                res.expected_disagreement,
+                res.n_pairable_units,
+                res.n_pairable_values
             );
         }
         "fleiss" => {
-            let mat = read_csv_matrix(csv_path)?;
+            let dt = load_table(input_path, rest)?;
+            let (mat, _) = dt.to_matrix_listwise().map_err(|e| e.to_string())?;
             let mut ratings = Vec::with_capacity(mat.nrows);
             for r in 0..mat.nrows {
                 ratings.push(mat.row(r).iter().map(|&x| x.round() as i64).collect());

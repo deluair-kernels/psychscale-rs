@@ -459,9 +459,78 @@ pub fn rotate_loadings(loadings: &Matrix, opts: RotationOptions) -> Result<Rotat
 
     match opts.method {
         RotationMethod::None => unreachable!(),
-        RotationMethod::Varimax | RotationMethod::Quartimax | RotationMethod::Equamax => {
+        RotationMethod::Varimax => {
+            // Exact Kaiser (1958) planar Givens Varimax (zero heap allocations in inner loop)
+            let mut pat = work_a.clone();
+            let mut t = Matrix::identity(m);
+            let mut iters = 0usize;
+            let mut conv = false;
+            let pf = p as f64;
+            for sw in 0..opts.max_iter {
+                iters = sw + 1;
+                let mut max_ang = 0.0_f64;
+                for j in 0..m {
+                    for k in (j + 1)..m {
+                        let mut a_sum = 0.0;
+                        let mut b_sum = 0.0;
+                        let mut c_sum = 0.0;
+                        let mut d_sum = 0.0;
+                        for i in 0..p {
+                            let x = pat.get(i, j);
+                            let y = pat.get(i, k);
+                            let u = x * x - y * y;
+                            let v = 2.0 * x * y;
+                            a_sum += u;
+                            b_sum += v;
+                            c_sum += u * u - v * v;
+                            d_sum += 2.0 * u * v;
+                        }
+                        let num = d_sum - 2.0 * a_sum * b_sum / pf;
+                        let den = c_sum - (a_sum * a_sum - b_sum * b_sum) / pf;
+                        let phi = 0.25 * num.atan2(den);
+                        if phi.abs() > max_ang {
+                            max_ang = phi.abs();
+                        }
+                        if phi.abs() > 1e-12 {
+                            let (sn, cs) = phi.sin_cos();
+                            for i in 0..p {
+                                let x = pat.get(i, j);
+                                let y = pat.get(i, k);
+                                pat.set(i, j, cs * x + sn * y);
+                                pat.set(i, k, -sn * x + cs * y);
+                            }
+                            for i in 0..m {
+                                let tx = t.get(i, j);
+                                let ty = t.get(i, k);
+                                t.set(i, j, cs * tx + sn * ty);
+                                t.set(i, k, -sn * tx + cs * ty);
+                            }
+                        }
+                    }
+                }
+                if max_ang < opts.tol.min(1e-8) {
+                    conv = true;
+                    break;
+                }
+            }
+            let (crit, _) = orthomax_criterion_and_grad(&pat, 1.0);
+            if opts.kaiser_normalize {
+                kaiser_denormalize_rows(&mut pat, &row_norms);
+            }
+            let (pattern, structure, phi, rotation_matrix) =
+                canonicalize_factors(pat, Matrix::identity(m), t)?;
+            Ok(RotationResult {
+                pattern,
+                structure,
+                phi,
+                rotation_matrix,
+                criterion: crit,
+                iterations: iters,
+                converged: conv,
+            })
+        }
+        RotationMethod::Quartimax | RotationMethod::Equamax => {
             let gamma = match opts.method {
-                RotationMethod::Varimax => 1.0,
                 RotationMethod::Quartimax => 0.0,
                 RotationMethod::Equamax => 0.5 * (m as f64),
                 _ => unreachable!(),

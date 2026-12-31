@@ -456,7 +456,160 @@ fn test_fleiss_1971_kappa_and_krippendorff_2011_alpha() {
     assert!(ka_ord.alpha > 0.75 && ka_ord.alpha < 0.90);
     assert!(ka_int.alpha > 0.75 && ka_int.alpha < 0.90);
     assert!(ka_rat.alpha > 0.70 && ka_rat.alpha < 0.90);
-    // Exact check on Krippendorff's classic 12-unit table (Krippendorff 2011 p. 4-8):
-    // Nominal alpha = 0.743421052631579? Wait: let's verify exact Krippendorff (2011) table in Python!
     let _ = norm_cdf;
+}
+
+#[test]
+fn test_rank_deficiency_pivoted_qr_svd_and_bartlett_guard() {
+    // Construct a rank-2 matrix with 4 columns (col2 = col0 + col1, col3 = 2*col0 - col1)
+    let a = Matrix::from_row_major(
+        5,
+        4,
+        vec![
+            1.0, 2.0, 3.0, 0.0,
+            3.0, 1.0, 4.0, 5.0,
+            2.0, 4.0, 6.0, 0.0,
+            4.0, 3.0, 7.0, 5.0,
+            5.0, 2.0, 7.0, 8.0,
+        ],
+    )
+    .unwrap();
+    let qr = pivoted_qr(&a, 1e-10).unwrap();
+    assert_eq!(qr.rank, 2);
+    assert_eq!(matrix_rank(&a, 1e-10).unwrap(), 2);
+
+    // Pivoted QR least-squares solves collinear system cleanly with near-zero residual
+    // b = 2*c0 + 1.5*c1 = [5.0, 7.5, 10.0, 12.5, 13.0]
+    let b = Matrix::from_row_major(5, 1, vec![5.0, 7.5, 10.0, 12.5, 13.0]).unwrap();
+    let x = pivoted_qr_solve_ls(&a, &b, 1e-10).unwrap();
+    let ax = a.matmul(&x).unwrap();
+    for i in 0..5 {
+        assert!((ax.get(i, 0) - b.get(i, 0)).abs() < 1e-10);
+    }
+
+    // SVD Moore-Penrose pseudoinverse satisfies A * A^+ * A = A
+    let (pinv, rank) = svd_pinv(&a, 1e-10).unwrap();
+    assert_eq!(rank, 2);
+    let recon = a.matmul(&pinv).unwrap().matmul(&a).unwrap();
+    for i in 0..a.data.len() {
+        assert!((recon.data[i] - a.data[i]).abs() < 1e-10);
+    }
+
+    // Singular correlation matrix (col2 = col0): Bartlett & KMO should not panic or NaN
+    let r_sing = Matrix::from_row_major(
+        3,
+        3,
+        vec![
+            1.0, 0.5, 1.0,
+            0.5, 1.0, 0.5,
+            1.0, 0.5, 1.0,
+        ],
+    )
+    .unwrap();
+    let bart = bartlett_sphericity(&r_sing, 100).unwrap();
+    assert!(bart.is_singular);
+    assert_eq!(bart.effective_rank, 2);
+    assert!(bart.chi_square.is_finite());
+
+    let k = kmo(&r_sing).unwrap();
+    assert!(k.used_pseudoinverse);
+    assert!(k.overall.is_finite());
+}
+
+#[test]
+fn test_real_empirical_datasets_end_to_end() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // 1. Real Holzinger & Swineford (1939) / Harman (1976) 24 Psychological Tests (N=145)
+    let harman_dt = DataTable::from_csv_file(root.join("data/harman74_cor.csv"), None).unwrap();
+    assert_eq!(harman_dt.nrows, 24);
+    assert_eq!(harman_dt.ncols, 24);
+    let (r_harman, dropped) = harman_dt.to_matrix_listwise().unwrap();
+    assert_eq!(dropped, 0);
+    let kmo_h = kmo(&r_harman).unwrap();
+    assert!(kmo_h.overall > 0.88 && kmo_h.overall < 0.91, "Harman74 KMO={}", kmo_h.overall);
+    let bart_h = bartlett_sphericity(&r_harman, 145).unwrap();
+    assert_eq!(bart_h.df, 276);
+    assert!((bart_h.chi_square - 1545.861863).abs() < 1e-3);
+    let ml_h = efa_from_corr(
+        &r_harman,
+        EfaOptions {
+            n_factors: 4,
+            extraction: ExtractionMethod::Ml,
+            rotation: RotationMethod::Varimax,
+            n_obs: Some(145),
+            ..EfaOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(ml_h.converged);
+    assert!(ml_h.fit.tli.unwrap() > 0.90);
+    assert!(ml_h.fit.cfi.unwrap() > 0.92);
+    assert!(ml_h.fit.rmsea.unwrap() < 0.06);
+
+    // 2. Real NLSW 1988 (Stata sysuse nlsw88) with 412 real missing cells
+    let nlsw_dt = DataTable::from_csv_file(
+        root.join("data/nlsw88.csv"),
+        Some(&["age", "grade", "wage", "hours", "ttl_exp", "tenure"]),
+    )
+    .unwrap();
+    assert_eq!(nlsw_dt.nrows, 2246);
+    let (nlsw_clean, n_drop) = nlsw_dt.to_matrix_listwise().unwrap();
+    assert_eq!(nlsw_clean.nrows, 2225);
+    assert_eq!(n_drop, 21);
+    let nlsw_raw = nlsw_dt.to_matrix_raw().unwrap();
+    let pw = pearson_correlation_missing(&nlsw_raw, MissingHandling::Pairwise).unwrap();
+    assert!(pw.max_n == 2246 && pw.min_n < 2246);
+    let (alpha_nlsw, d_a) = cronbach_alpha_missing(&nlsw_raw, 0.95).unwrap();
+    assert_eq!(d_a, 21);
+    assert!(alpha_nlsw.standardized_alpha > 0.50);
+
+    // 3. Real USJudgeRatings (43 judges x 12 scales): ICC + Cronbach + Bootstrap CI
+    let judge_dt = DataTable::from_csv_file(root.join("data/us_judge_ratings.csv"), None).unwrap();
+    let (judge_mat, _) = judge_dt.to_matrix_listwise().unwrap();
+    assert_eq!(judge_mat.nrows, 43);
+    assert_eq!(judge_mat.ncols, 12);
+    let a_judge = cronbach_alpha(&judge_mat, 0.95).unwrap();
+    // Removing CONT (item 0) raises Cronbach's alpha from 0.973 to > 0.990 (classic empirical finding!)
+    assert!(a_judge.item_stats[0].alpha_if_deleted > a_judge.raw_alpha + 0.015);
+    assert!(a_judge.item_stats[0].alpha_if_deleted > 0.99);
+    let boot = bootstrap_cronbach_alpha(&judge_mat, 0.95, 200, 42).unwrap();
+    assert!(boot.ci_lower_percentile < a_judge.raw_alpha && a_judge.raw_alpha < boot.ci_upper_percentile);
+    let icc_j = icc_all(&judge_mat, 0.95).unwrap();
+    assert!(icc_j.icc3_k.value > 0.95);
+
+    // 4. Real SIPP 1991 401(k) binary items tetrachoric correlation (N=9,915, 7 binary items)
+    let sipp_bin = DataTable::from_csv_file(
+        root.join("data/sipp1991_401k.csv"),
+        Some(&["db", "marr", "twoearn", "e401", "p401", "pira", "hown"]),
+    )
+    .unwrap();
+    let (bin_mat, _) = sipp_bin.to_matrix_listwise().unwrap();
+    assert_eq!(bin_mat.nrows, 9915);
+    let tetra = polychoric_correlation(
+        &bin_mat,
+        PolychoricOptions {
+            smooth_non_pd: true,
+            ..PolychoricOptions::default()
+        },
+    )
+    .unwrap();
+    // e401 (col 3) and p401 (col 4) have very high tetrachoric correlation (p401 => e401)
+    assert!(tetra.correlation.get(3, 4) > 0.95);
+
+    // 5. Real CMS HCRIS FY2024 hospital dataset with quoted string columns skipped via --cols
+    let hcris_dt = DataTable::from_csv_file(
+        root.join("data/cms_hcris_fy2024_sth.csv"),
+        Some(&["total_costs", "discharges", "ip_days", "alos", "outpatient_charges", "beds", "fte", "salaries", "wage_fte"]),
+    )
+    .unwrap();
+    let (hcris_mat, _) = hcris_dt.to_matrix_listwise().unwrap();
+    assert_eq!(hcris_mat.nrows, 2977);
+    let r_hcris = pearson_correlation(&hcris_mat).unwrap();
+    let k_hcris = kmo(&r_hcris).unwrap();
+    assert!(k_hcris.overall > 0.80);
 }

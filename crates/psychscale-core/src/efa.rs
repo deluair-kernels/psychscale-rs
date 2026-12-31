@@ -56,6 +56,8 @@ pub struct EfaFitStats {
     pub p_value: Option<f64>,
     /// Tucker-Lewis Index (NNFI).
     pub tli: Option<f64>,
+    /// Comparative Fit Index (Bentler 1990).
+    pub cfi: Option<f64>,
     /// Root Mean Square Error of Approximation.
     pub rmsea: Option<f64>,
     /// Bayesian Information Criterion (`chi2 - df * ln(n)`).
@@ -129,6 +131,9 @@ pub struct EfaResult {
 }
 
 /// Compute Squared Multiple Correlations (SMC) `1 - 1 / (R^{-1})_{ii}` for communality initialization.
+/// Uses Cholesky inverse when `R` is strictly positive definite, falling back to rank-revealing
+/// spectral pseudoinverse (`sym_inverse_or_pinv`) and finally max squared off-diagonal correlation
+/// for collinear / singular empirical correlation matrices.
 pub fn squared_multiple_correlations(r: &Matrix) -> Result<Vec<f64>> {
     let p = r.nrows;
     if let Ok((inv, _)) = cholesky_inverse_and_logdet(r) {
@@ -143,7 +148,23 @@ pub fn squared_multiple_correlations(r: &Matrix) -> Result<Vec<f64>> {
         }
         return Ok(smc);
     }
-    // Fallback for singular R: max squared off-diagonal correlation
+    if let Ok((pinv, _)) = sym_inverse_or_pinv(r, 1e-10) {
+        let mut smc = Vec::with_capacity(p);
+        let mut all_valid = true;
+        for i in 0..p {
+            let d = pinv.get(i, i);
+            if d > 1.0 - 1e-9 {
+                smc.push((1.0 - 1.0 / d).clamp(0.0, 1.0 - 1e-6));
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid {
+            return Ok(smc);
+        }
+    }
+    // Fallback for strictly singular R: max squared off-diagonal correlation
     let mut smc = vec![0.0; p];
     for i in 0..p {
         let mut m = 0.0_f64;
@@ -792,6 +813,7 @@ pub fn efa_from_corr(r: &Matrix, opts: EfaOptions) -> Result<EfaResult> {
     let mut chi_square = None;
     let mut p_value = None;
     let mut tli = None;
+    let mut cfi = None;
     let mut rmsea = None;
     let mut bic = None;
 
@@ -816,11 +838,12 @@ pub fn efa_from_corr(r: &Matrix, opts: EfaOptions) -> Result<EfaResult> {
             if den.abs() > 1e-12 {
                 tli = Some(num / den);
             }
+            let cfi_den = (chi2_null - df_null).max(0.0);
+            if cfi_den > 1e-12 {
+                cfi = Some((1.0 - (chi2 - df_val as f64).max(0.0) / cfi_den).clamp(0.0, 1.0));
+            }
         }
     }
-
-    // Touch sym_inverse_or_pinv import cleanliness check
-    let _ = sym_inverse_or_pinv;
 
     Ok(EfaResult {
         unrotated_loadings: unrotated,
@@ -845,6 +868,7 @@ pub fn efa_from_corr(r: &Matrix, opts: EfaOptions) -> Result<EfaResult> {
             chi_square,
             p_value,
             tli,
+            cfi,
             rmsea,
             bic,
         },

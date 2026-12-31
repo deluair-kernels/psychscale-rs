@@ -1,41 +1,49 @@
-# Codebase Ledger — `psychscale-rs`
+# Codebase Ledger — `psychscale-rs` (SOTA v2)
 
 ## Architecture & Module Map
-Workspace root: `Cargo.toml` (`edition = "2024"`, `[profile.release]` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`). Zero external crate dependencies across both crates.
+Workspace root: `Cargo.toml` (`edition = "2024"`, `[profile.release]` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`). Zero external crate dependencies across both crates; parallelism uses Rust standard library `std::thread::scope` (controlled via `PSYCHSCALE_THREADS`, defaulting to `available_parallelism().clamp(1, 16)`).
 
+- `data/` (1.09 MB total, 5 canonical real public datasets + `MANIFEST.md` with SHA-256 checksums)
+  - `sipp1991_401k.csv` — SIPP 1991 401(k) household survey ($9,915 \times 14$, continuous + 7 binary indicators; also expanded deterministically to $200,000 \times 14$ for large-scale stress benchmarks).
+  - `nlsw88.csv` — NLSW 1988 exported from StataNow 19.5 SE `sysuse nlsw88` ($2,246 \times 17$, 412 real missing values).
+  - `harman74_cor.csv` — Holzinger & Swineford (1939) / Harman (1976) 24 Psychological Ability Tests correlation matrix ($24 \times 24, N = 145$).
+  - `us_judge_ratings.csv` — New Haven Register (1977) US Superior Court Judge ratings ($43 \times 12$).
+  - `cms_hcris_fy2024_sth.csv` — CMS HCRIS FY2024 short-term acute care hospitals ($2,977 \times 18$, mixed quoted strings + numeric columns).
 - `crates/psychscale-core/src/`
   - `lib.rs` — Public API re-exports.
   - `error.rs` — `PsychError` enum (`InvalidDimensions`, `InvalidParameter`, `NonFiniteData`, `ZeroVariance`, `SingularMatrix`, `ConvergenceFailure`).
-  - `linalg.rs` — Row-major `Matrix`, 4-way unrolled `dot_slice`, 4×4 register-blocked `syrk_rows_into`, zero-allocation EISPACK `tred1`+`tql1` (`sym_eigenvalues_only_into` with slice-split non-aliasing Householder updates), full `tred2`+`tql2` (`sym_eigen_desc`), Cholesky inverse + log-det, LU solve/inverse, eigendecomposition pseudoinverse & symmetric matrix square root, one-sided Jacobi SVD polar projection (`polar_orthogonal`).
-  - `stats.rs` — Cody rational `erfc_exact`, `norm_pdf`, `norm_cdf`, Acklam+Halley `norm_inv`, Genz (2004) / Drezner-Wesolowsky (1990) 20-pt Gauss-Legendre `bvn_cdf`, shared-$\rho$ precomputed `bvn_cdf_pdf_grid`, Lanczos `ln_gamma`, incomplete gamma `gamma_q` / `chi2_sf`, Lentz incomplete beta `beta_inc` / `f_cdf` / `f_sf` / safeguarded Newton-bisection `f_inv`, `Xoshiro256++` + Marsaglia polar normal + Marsaglia-Tsang Gamma/Chi PRNG (`Rng`).
-  - `correlation.rs` — `covariance_matrix`, `pearson_correlation`, `spearman_correlation` (exact average-rank ties), Olsson (1979) two-step `polychoric_correlation` & `polychoric_from_table` (Plackett Fisher scoring + monotone backtracking line search), `smooth_correlation` (eigenvalue floor + unit-diagonal projection).
-  - `adequacy.rs` — `kmo` (overall, Kaiser rating, per-item anti-image MSA, anti-image cov/corr) and `bartlett_sphericity`.
-  - `retention.rs` — `horn_parallel_analysis` & `horn_parallel_from_corr` (`ParametricWishart` exact Bartlett decomposition $O(p^3)$ and `Permutation` Buja-Eyuboglu column shuffles; PCA and SMC-reduced FA targets) and `velicer_map` (1976 $\text{MAP}_2$ & 2000 $\text{MAP}_4$).
-  - `efa.rs` — `efa_from_corr` supporting `Pca`, `Paf`, `Ml`, `Uls`, and `Gls`; box-constrained L-BFGS (`lbfgs_box`) with analytical profiled gradients (`ml_objective_and_grad`, `uls_objective_and_grad`, `gls_objective_and_grad`), Heywood-case diagnostics (`Boundary`, `UltraHeywood`), Hofmann complexity, RMSR, fit off-diagonal, $\chi^2$, TLI, RMSEA, and BIC.
-  - `rotation.rs` — `rotate_loadings` implementing Jennrich (2001) Orthogonal GPA (`Varimax`, `Quartimax`, `Equamax`), Jennrich (2002) Oblique GPA (`DirectOblimin`, multi-start `Geomin`), and `Promax` (Hendrickson & White 1964), with optional Kaiser row normalization and canonical factor ordering/sign alignment.
+  - `data.rs` — Native RFC-4180 CSV & JSON `DataTable` ingestion, `--cols` column selection by name/index, Stata/R/SPSS missing-token detection (`NA`, `NaN`, `null`, blank, `.`, `.a`–`.z`), `MissingHandling::{Listwise, Pairwise}`, `filter_listwise`, and `MissingSummary`.
+  - `linalg.rs` — Row-major `Matrix`, `num_threads()`, 4-way unrolled `dot_slice`, cache-blocked parallel 4×4 `syrk_rows_into`, zero-allocation EISPACK `tred1`+`tql1` (`sym_eigenvalues_only_into`), full `tred2`+`tql2` (`sym_eigen_desc`), Cholesky inverse + log-det, LU solve/inverse, eigendecomposition pseudoinverse & symmetric matrix square root, one-sided Jacobi SVD (`svd_thin`, `svd_pinv`, `matrix_rank`), column-pivoted Householder QR (`pivoted_qr`, `pivoted_qr_solve_ls`), and polar projection (`polar_orthogonal`).
+  - `stats.rs` — Cody rational `erfc_exact`, `norm_pdf`, `norm_cdf`, Acklam+Halley `norm_inv`, Genz (2004) 20-pt Gauss-Legendre `bvn_cdf` & shared-$\rho$ `bvn_cdf_pdf_grid`, Lanczos `ln_gamma`, `gamma_q` / `chi2_sf`, Lentz `beta_inc` / `f_cdf` / `f_sf` / safeguarded Newton-bisection `f_inv`, and `Xoshiro256++` + Marsaglia-Tsang Gamma/Chi PRNG (`Rng`).
+  - `correlation.rs` — Zero-transpose L1-resident parallel `means_and_covariance` (fused finiteness check + tuned thread threshold), `corr_from_covariance`, `covariance_matrix`, `pearson_correlation`, parallel `spearman_correlation`, work-stealing parallel Olsson (1979) two-step `polychoric_correlation` & `polychoric_from_table`, `smooth_correlation`, and missing-data variants (`covariance_matrix_missing`, `pearson_correlation_missing`, `spearman_correlation_missing`, `polychoric_correlation_missing`).
+  - `adequacy.rs` — `kmo` (overall, Kaiser rating, per-item anti-image MSA, anti-image cov/corr, pseudoinverse flag) and `bartlett_sphericity` (with singular/rank-deficient positive-eigenvalue fallback reporting `is_singular` and `effective_rank`).
+  - `retention.rs` — Parallel `horn_parallel_analysis` & `horn_parallel_from_corr` (exact Bartlett-Wishart $O(p^3)$ and Buja-Eyuboglu permutation; deterministic per-iteration seeding across thread counts) and `velicer_map` ($\text{MAP}_2$ & $\text{MAP}_4$).
+  - `efa.rs` — `efa_from_corr` (`Pca`, `Paf`, `Ml`, `Uls`, `Gls`), box-constrained L-BFGS with analytical profiled gradients, rank-revealing `squared_multiple_correlations`, Heywood diagnostics, Hofmann complexity, RMSR, fit off-diagonal, $\chi^2$, TLI, CFI, RMSEA, and BIC.
+  - `rotation.rs` — `rotate_loadings`: zero-allocation Kaiser planar Givens `Varimax`, Jennrich (2001) Orthogonal GPA (`Quartimax`, `Equamax`), Jennrich (2002) Oblique GPA (`DirectOblimin`, multi-start `Geomin`), and `Promax`.
   - `scores.rs` — `factor_scores` (`Regression`, `Bartlett`, `AndersonRubin`) + Grice (2001) determinacy.
-  - `reliability.rs` — `cronbach_alpha` (raw/std, item-deleted table, exact Feldt 1965 CI), `mcdonald_omega_from_corr` (Schmid-Leiman 1957 $\omega_h$ and $\omega_t$), `guttman_lambdas` / `guttman_lambdas_from_cov` ($\lambda_1 \dots \lambda_6$ with branchless Gray-code exact $\lambda_4$ for $k \le 20$), `icc_all` (all 6 Shrout-Fleiss / McGraw-Wong forms + McGraw-Wong Table 7 Satterthwaite CIs), `fleiss_kappa_from_counts` / `fleiss_kappa_from_ratings` (with Fleiss-Nee-Landis SE), and `krippendorff_alpha` (Nominal, Ordinal, Interval, Ratio with missing values).
+  - `reliability.rs` — `cronbach_alpha` & `cronbach_alpha_from_cov` & `cronbach_alpha_missing` (raw/std, item-deleted diagnostics, exact Feldt 1965 CI), parallel `bootstrap_cronbach_alpha` (percentile + BC CI), `mcdonald_omega_from_corr` / `mcdonald_omega_from_data` / `bootstrap_omega` (Schmid-Leiman 1957), `guttman_lambdas` / `guttman_lambdas_from_cov` (parallel Gray-code exact $\lambda_4$ for $k \le 20$), parallel `icc_all` & `icc_all_missing` (all 6 Shrout-Fleiss / McGraw-Wong forms + Satterthwaite CIs), `fleiss_kappa_from_counts` / `fleiss_kappa_from_ratings`, and `krippendorff_alpha`.
 - `crates/psychscale-cli/src/`
-  - `main.rs` — Zero-dependency CSV/JSON CLI (`corr`, `adequacy`, `parallel`, `map`, `efa`, `reliability`, `icc`, `krippendorff`, `fleiss`).
-  - `bench.rs` — Dedicated in-process kernel benchmark binary (`psychscale-bench`).
+  - `main.rs` — Zero-dependency CSV/JSON CLI supporting `--cols`, `--missing listwise|pairwise`, `--corr-matrix`, `--n-obs`, and `--bootstrap`.
+  - `bench.rs` — Dedicated in-process 7-workload real-data & scale benchmark binary (`psychscale-bench`).
 - `benchmarks/`
-  - `reference.c` — Equivalent Clang `-O3` C99 reference benchmark.
-  - `check.py` — Cross-implementation numerical parity verifier, CLI vs. SciPy verifier, and `results.json` generator.
-  - `results.json` — Real same-host measured benchmark receipts.
-- `scripts/verify.sh` — Executable local CI gate (zero hosted GitHub Actions CI).
+  - `reference.c` — Symmetric `clang -O3 -mcpu=native` C99 reference across all 7 workloads.
+  - `bench_r.R` — Actual R 4.6.2 benchmark (`stats::factanal`, `stats::cor`, `stats::varimax`, `data.table`).
+  - `bench_stata.do` — Actual StataNow 19.5 SE benchmark (`factormat`, `factor ..., ipf`, `estat kmo`, `rotate, varimax kaiser`, `alpha`).
+  - `check.py` — 5-engine orchestrator, `<= 1e-10` scalar parity verifier, real-data CLI verifier, and `results.json` generator.
+  - `results.json` — Real same-host 5-engine measured receipts & dataset SHA-256 checksums.
+- `scripts/verify.sh` — Executable local CI gate (zero hosted GitHub Actions CI, zero tracked runner junk).
 
-## Verified Mathematical Invariants & Test Receipts
-Verified by `scripts/verify.sh` (exit 0 on Apple M4, `rustc 1.101.0`, `Apple clang 21.0.0`, `Python 3.13.3 / NumPy 2.2.6 / SciPy 1.15.3`):
-1. **Linear algebra & special functions** (`cargo test --release`, 5 unit tests): `sym_eigen_desc` satisfies $\|AV - V\Lambda\|_\infty < 10^{-12}$ and $\|V^T V - I\|_\infty < 10^{-12}$; `sym_eigenvalues_only_into` matches full eigendecomposition to $< 10^{-12}$; `bvn_cdf(0, 0; \rho)` matches Sheppard's exact $\frac{1}{4} + \frac{\arcsin\rho}{2\pi}$ to $< 10^{-13}$ for $|\rho| \le 0.999$; `norm_inv(norm_cdf(x))` round-trips to $< 10^{-13}$; `f_inv` and `chi2_sf` match exact quantiles to $< 10^{-10}$.
-2. **Analytical EFA gradients** (`tests/psychometrics.rs`, 8 integration tests): `ml_objective_and_grad`, `uls_objective_and_grad`, and `gls_objective_and_grad` verified against central finite differences to $< 10^{-6}$.
-3. **Rotation & factor score invariants**: All 6 rotations preserve reproduced common correlations $L \Phi L^T = \Lambda_0 \Lambda_0^T$ to $< 10^{-8}$; Anderson-Rubin factor scores satisfy exact orthogonality $\|\operatorname{Corr}(\hat{F}) - I_m\|_\infty < 10^{-10}$.
-4. **Published textbook benchmarks**:
-   - Shrout & Fleiss (1979, Table 2) 6×4 ratings: all 6 ICC forms match exact values (`0.165742`, `0.289764`, `0.714841`, `0.442797`, `0.620051`, `0.909316`) to $< 10^{-12}$.
-   - Fleiss (1971) 10×5 counts: $P_{\text{obs}} = 0.378022$, $P_e = 0.212755$, $\kappa = 0.209931$ to $< 10^{-10}$.
-   - Guttman identities: $\lambda_3 = \alpha_{\text{raw}}$ to $< 10^{-12}$, $\lambda_1 < \lambda_3 \le \lambda_2 \le \lambda_4$.
-   - Krippendorff (2011) missing-data 12-unit table: correctly skips single-coded units (`n_pairable_units = 10`) across Nominal, Ordinal, Interval, and Ratio levels.
-5. **Cross-implementation benchmark checksum parity** (`benchmarks/check.py`):
-   - `polychoric_50x2000`: Rust `12.24 ms` vs C `-O3` `34.18 ms` (`2.79x`) vs Python/SciPy `162.49 ms` (`13.27x`), `diff_C = 6.26e-08`, `diff_Py = 4.10e-07`.
-   - `parallel_60x1000_2000iter`: Rust `235.91 ms` vs C `-O3` `230.83 ms` (`0.98x`) vs NumPy `240.36 ms` (`1.02x`), `diff_C = 0.0`.
-   - `efa_pipeline_80x2000`: Rust `6.75 ms` vs C `-O3` `7.30 ms` (`1.08x`) vs NumPy/Accelerate `4.35 ms`, `diff_C = 0.0`, `diff_Py = 1.28e-13`.
-   - `reliability_suite_20x2000`: Rust `2.46 ms` vs C `-O3` `3.02 ms` (`1.22x`) vs NumPy/SciPy `257.57 ms` (`104.62x`), `diff_C = 0.0`, `diff_Py = 4.46e-13`.
+## Verified Mathematical Invariants & 5-Engine Receipts
+Verified by `./scripts/verify.sh` (exit 0 on Apple M4, 10-core arm64, `rustc 1.101.0`, `Apple clang 21.0.0 -O3 -mcpu=native`, `Python 3.12.13 / NumPy 2.6.0 / SciPy 1.18.1 / Pandas 3.1.2`, `R 4.6.2`, `StataNow 19.5 SE`):
+1. **Unit & integration suite** (`cargo test --release`, 17 tests: 7 unit + 10 integration):
+   - Eigendecomposition, Cholesky/LU, pivoted QR rank-deficiency LS, SVD Moore-Penrose pseudoinverse ($A A^+ A = A$), singular-matrix Bartlett & KMO guards, special functions, analytical ML/ULS/GLS gradients vs. finite differences, rotation correlation invariance, Anderson-Rubin orthogonality, Heywood detection, Shrout-Fleiss (1979) Table 2 ICCs, Fleiss (1971) $\kappa$, Krippendorff (2011) missing-data $\alpha$, and end-to-end real-data verification on all 5 datasets in `data/`.
+2. **5-Engine Scalar Parity (`benchmarks/results.json`)**:
+   - `harman74_kmo = 0.881333502410017`: `diff_Py = 4.44e-16`, `diff_R = 0.0`, `diff_Stata = 0.0`.
+   - `harman74_ml_chi2 = 226.683844723261`: `diff_Py = 2.16e-11`, `diff_R = 5.16e-08` (vs. `stats::factanal`).
+   - `sipp1991_kmo = 0.703564828032111`, `alpha_raw = 0.653678482571108`, `alpha_std = 0.756827866555298`: max diff across Python, R, and StataNow 19.5 SE $\le 7.99 \times 10^{-15}$.
+   - `nlsw88` missing-data listwise ($N = 2,225$): `kmo`, `alpha_raw`, `alpha_std` match Python, R, and StataNow 19.5 SE (`casewise`) to $\le 6.99 \times 10^{-15}$.
+   - `sipp200k` ($200,000 \times 14$): `kmo` and `alpha_raw` match Python, R, and StataNow 19.5 SE to $\le 1.31 \times 10^{-13}$.
+3. **5-Engine Performance Highlights (`benchmarks/results.json`)**:
+   - `sipp1991_scale_200kx14`: Rust **5.58 ms** vs. Clang `-O3 -mcpu=native` 9.70 ms (**1.74×**) vs. Python/SciPy 10.56 ms (**1.89×**) vs. R 4.6.2 62.21 ms (**11.14×**) vs. StataNow 19.5 SE 949.0 ms compute (**170.0×**) / 1,881.7 ms wall (**337.1×**).
+   - `polychoric_50x2000`: Rust **4.60 ms** vs. Clang `-O3 -mcpu=native` 34.77 ms (**7.57×**) vs. Python/SciPy 135.66 ms (**29.52×**) vs. R 4.6.2 219.91 ms (**47.85×**).
+   - `parallel_60x1000_2000iter`: Rust **51.17 ms** vs. Clang `-O3 -mcpu=native` 222.76 ms (**4.35×**) vs. Python/NumPy 241.19 ms (**4.71×**) vs. R 4.6.2 326.84 ms (**6.39×**), `diff_C = 0.0`.

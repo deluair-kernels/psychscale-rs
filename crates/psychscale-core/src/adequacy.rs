@@ -1,5 +1,5 @@
 use crate::error::{PsychError, Result};
-use crate::linalg::{Matrix, cholesky_inverse_and_logdet, sym_inverse_or_pinv};
+use crate::linalg::{Matrix, cholesky_inverse_and_logdet, sym_eigen_desc, sym_inverse_or_pinv};
 use crate::stats::chi2_sf;
 
 /// Qualitative Kaiser (1974) interpretation of overall KMO.
@@ -67,6 +67,10 @@ pub struct BartlettResult {
     pub df: usize,
     pub p_value: f64,
     pub log_det: f64,
+    /// `true` if `R` was singular or numerically rank-deficient and floored log-det was used.
+    pub is_singular: bool,
+    /// Effective numerical rank of `R` (equals `p` when positive definite).
+    pub effective_rank: usize,
 }
 
 /// Compute Kaiser-Meyer-Olkin (KMO) overall and per-item anti-image MSA from a correlation matrix `R`.
@@ -159,7 +163,26 @@ pub fn bartlett_sphericity(r: &Matrix, n_obs: usize) -> Result<BartlettResult> {
             "Bartlett's test requires n_obs ({n_obs}) > p ({p})"
         )));
     }
-    let (_, log_det) = cholesky_inverse_and_logdet(r)?;
+    let (log_det, is_singular, effective_rank) = match cholesky_inverse_and_logdet(r) {
+        Ok((_, ld)) => (ld, false, p),
+        Err(_) => {
+            // Rank-deficient / near-singular correlation matrix: use positive-eigenvalue pseudo-logdet
+            let eig = sym_eigen_desc(r)?;
+            let max_ev = eig.values.first().copied().unwrap_or(1.0).max(1.0);
+            let cutoff = 1e-12 * max_ev;
+            let mut ld = 0.0;
+            let mut rank = 0usize;
+            for &ev in &eig.values {
+                if ev > cutoff {
+                    ld += ev.ln();
+                    rank += 1;
+                } else {
+                    ld += cutoff.ln();
+                }
+            }
+            (ld, true, rank)
+        }
+    };
     let scale = (n_obs as f64 - 1.0) - (2.0 * p as f64 + 5.0) / 6.0;
     let chi_square = (-scale * log_det).max(0.0);
     let df = p * (p - 1) / 2;
@@ -169,5 +192,7 @@ pub fn bartlett_sphericity(r: &Matrix, n_obs: usize) -> Result<BartlettResult> {
         df,
         p_value,
         log_det,
+        is_singular,
+        effective_rank,
     })
 }

@@ -1,15 +1,14 @@
-//! Dedicated in-process benchmark binary for `psychscale-rs`.
-//! Times pure Rust kernels over 9 runs after 2 warmup runs (zero CLI spawn overhead)
-//! and prints structured JSON with medians, min/max, and exact numerical checksums
-//! matching `benchmarks/reference.c` and `benchmarks/check.py`.
+//! Dedicated in-process benchmark binary for `psychscale-rs` (SOTA v2).
+//! Loads real empirical datasets from `data/` and times pure Rust kernels over 9 runs
+//! after 2 warmup runs (zero CLI spawn overhead), emitting structured JSON with medians,
+//! min/max, exact parity scalars, and checksums matching `benchmarks/reference.c`,
+//! `benchmarks/bench_r.R`, `benchmarks/bench_stata.do`, and `benchmarks/check.py`.
 
-use psychscale_core::stats::Rng;
 use psychscale_core::*;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::Instant;
 
-/// Deterministic multi-factor Likert matrix generator (identical in Rust, C, and Python).
-/// Uses SplitMix64 + Box-Muller for exact cross-language reproducibility.
 struct SplitMix {
     state: u64,
 }
@@ -118,6 +117,18 @@ fn generate_continuous_dataset(n: usize, p: usize, n_factors: usize, seed: u64) 
     Matrix::from_row_major(n, p, data).unwrap()
 }
 
+/// Deterministic survey-block expansion of a real empirical matrix to `target_n` rows
+/// (`row[i] = base[i % base.nrows]`), preserving exact empirical marginals and covariance.
+fn expand_empirical(base: &Matrix, target_n: usize) -> Matrix {
+    let p = base.ncols;
+    let mut out = vec![0.0; target_n * p];
+    for i in 0..target_n {
+        let src = base.row(i % base.nrows);
+        out[i * p..(i + 1) * p].copy_from_slice(src);
+    }
+    Matrix::from_row_major(target_n, p, out).unwrap()
+}
+
 struct BenchTiming {
     median_ms: f64,
     min_ms: f64,
@@ -150,10 +161,229 @@ fn time_kernel<F: FnMut() -> f64>(warmup: usize, runs: usize, mut f: F) -> Bench
     }
 }
 
+fn data_dir() -> PathBuf {
+    let mut p = std::env::current_dir().unwrap();
+    if p.join("data").is_dir() {
+        return p.join("data");
+    }
+    p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("data");
+    p
+}
+
 fn main() {
-    // Workload 1: Olsson (1979) two-step Polychoric correlation matrix (N=2000, p=50 5-pt Likert)
-    let likert_50 = generate_likert_dataset(2000, 50, 5, 202601);
+    let ddir = data_dir();
+
+    // Load real empirical datasets from data/
+    let harman_dt = DataTable::from_csv_file(ddir.join("harman74_cor.csv"), None).unwrap();
+    let (r_harman, _) = harman_dt.to_matrix_listwise().unwrap();
+
+    let sipp_dt = DataTable::from_csv_file(ddir.join("sipp1991_401k.csv"), None).unwrap();
+    let (sipp_mat, _) = sipp_dt.to_matrix_listwise().unwrap();
+
+    let sipp_bin_dt = DataTable::from_csv_file(
+        ddir.join("sipp1991_401k.csv"),
+        Some(&["db", "marr", "twoearn", "e401", "p401", "pira", "hown"]),
+    )
+    .unwrap();
+    let (sipp_bin_mat, _) = sipp_bin_dt.to_matrix_listwise().unwrap();
+
+    let nlsw_dt = DataTable::from_csv_file(
+        ddir.join("nlsw88.csv"),
+        Some(&["age", "grade", "wage", "hours", "ttl_exp", "tenure"]),
+    )
+    .unwrap();
+    let nlsw_raw = nlsw_dt.to_matrix_raw().unwrap();
+
+    // Large-scale real-data stress workload: 200,000 rows x 14 SIPP 1991 columns (2.8M cells)
+    let sipp_200k = expand_empirical(&sipp_mat, 200_000);
+
+    // W1: Real Harman74 (24x24, N=145) — KMO + Bartlett + Velicer MAP + PAF(4) + ML(4) + Varimax
+    let mut harman_kmo = 0.0;
+    let mut harman_bart = 0.0;
+    let mut harman_ml_chi2 = 0.0;
+    let mut harman_ml_sum_u = 0.0;
+    let mut harman_paf_sum_h2 = 0.0;
     let w1 = time_kernel(2, 9, || {
+        let k = kmo(&r_harman).unwrap();
+        let b = bartlett_sphericity(&r_harman, 145).unwrap();
+        let map = velicer_map(&r_harman).unwrap();
+        let paf = efa_from_corr(
+            &r_harman,
+            EfaOptions {
+                n_factors: 4,
+                extraction: ExtractionMethod::Paf,
+                rotation: RotationMethod::Varimax,
+                n_obs: Some(145),
+                ..EfaOptions::default()
+            },
+        )
+        .unwrap();
+        let ml = efa_from_corr(
+            &r_harman,
+            EfaOptions {
+                n_factors: 4,
+                extraction: ExtractionMethod::Ml,
+                rotation: RotationMethod::Varimax,
+                n_obs: Some(145),
+                ..EfaOptions::default()
+            },
+        )
+        .unwrap();
+        harman_kmo = k.overall;
+        harman_bart = b.chi_square;
+        harman_ml_chi2 = ml.fit.chi_square.unwrap();
+        harman_ml_sum_u = ml.uniquenesses.iter().sum();
+        harman_paf_sum_h2 = paf.communalities.iter().sum();
+        k.overall
+            + b.chi_square * 1e-4
+            + map.map_squared.iter().take(6).sum::<f64>()
+            + harman_paf_sum_h2
+            + harman_ml_chi2 * 1e-3
+    });
+
+    // W2: Real SIPP 1991 (9,915 x 14) — Pearson + KMO + Bartlett + PAF(3, Varimax) + Alpha + Feldt CI + exact Guttman lambda_1..6 + ICC
+    let mut sipp_kmo = 0.0;
+    let mut sipp_bart = 0.0;
+    let mut sipp_alpha_raw = 0.0;
+    let mut sipp_alpha_std = 0.0;
+    let mut sipp_l4 = 0.0;
+    let mut sipp_icc2_1 = 0.0;
+    let w2 = time_kernel(2, 9, || {
+        let (means, cov) = means_and_covariance(&sipp_mat).unwrap();
+        let r = corr_from_covariance(&cov).unwrap();
+        let k = kmo(&r).unwrap();
+        let b = bartlett_sphericity(&r, sipp_mat.nrows).unwrap();
+        let paf = efa_from_corr(
+            &r,
+            EfaOptions {
+                n_factors: 3,
+                extraction: ExtractionMethod::Paf,
+                rotation: RotationMethod::Varimax,
+                n_obs: Some(sipp_mat.nrows),
+                ..EfaOptions::default()
+            },
+        )
+        .unwrap();
+        let a = cronbach_alpha_from_cov(&cov, &means, sipp_mat.nrows, 0.95).unwrap();
+        let g = guttman_lambdas_from_cov(&cov).unwrap();
+        let icc = icc_all(&sipp_mat, 0.95).unwrap();
+        sipp_kmo = k.overall;
+        sipp_bart = b.chi_square;
+        sipp_alpha_raw = a.raw_alpha;
+        sipp_alpha_std = a.standardized_alpha;
+        sipp_l4 = g.lambda_4;
+        sipp_icc2_1 = icc.icc2_1.value;
+        k.overall
+            + b.chi_square * 1e-5
+            + paf.communalities.iter().sum::<f64>()
+            + a.raw_alpha
+            + a.standardized_alpha
+            + a.feldt_ci_lower
+            + a.feldt_ci_upper
+            + g.lambda_1
+            + g.lambda_2
+            + g.lambda_4
+            + g.lambda_5
+            + g.lambda_6
+            + icc.icc2_1.value
+            + icc.icc3_k.value
+    });
+
+    // W3: Real NLSW 1988 (2,246 -> 2,225 listwise, 6 items) — Missing filter + Pearson + KMO + Bartlett + PAF(2, Varimax) + Alpha
+    let mut nlsw_kmo = 0.0;
+    let mut nlsw_bart = 0.0;
+    let mut nlsw_alpha_raw = 0.0;
+    let mut nlsw_alpha_std = 0.0;
+    let mut nlsw_n_clean = 0usize;
+    let w3 = time_kernel(2, 9, || {
+        let (clean, _) = filter_listwise(&nlsw_raw).unwrap();
+        nlsw_n_clean = clean.nrows;
+        let (means, cov) = means_and_covariance(&clean).unwrap();
+        let r = corr_from_covariance(&cov).unwrap();
+        let k = kmo(&r).unwrap();
+        let b = bartlett_sphericity(&r, clean.nrows).unwrap();
+        let paf = efa_from_corr(
+            &r,
+            EfaOptions {
+                n_factors: 2,
+                extraction: ExtractionMethod::Paf,
+                rotation: RotationMethod::Varimax,
+                n_obs: Some(clean.nrows),
+                ..EfaOptions::default()
+            },
+        )
+        .unwrap();
+        let a = cronbach_alpha_from_cov(&cov, &means, clean.nrows, 0.95).unwrap();
+        nlsw_kmo = k.overall;
+        nlsw_bart = b.chi_square;
+        nlsw_alpha_raw = a.raw_alpha;
+        nlsw_alpha_std = a.standardized_alpha;
+        k.overall
+            + b.chi_square * 1e-4
+            + paf.communalities.iter().sum::<f64>()
+            + a.raw_alpha
+            + a.standardized_alpha
+            + a.feldt_ci_lower
+            + a.feldt_ci_upper
+    });
+
+    // W4: Large-Scale Empirical Stress Workload — Real SIPP 1991 expanded to N=200,000 x 14 (2.8M cells)
+    let mut s200_kmo = 0.0;
+    let mut s200_alpha_raw = 0.0;
+    let mut s200_alpha_std = 0.0;
+    let w4 = time_kernel(2, 9, || {
+        let (means, cov) = means_and_covariance(&sipp_200k).unwrap();
+        let r = corr_from_covariance(&cov).unwrap();
+        let k = kmo(&r).unwrap();
+        let b = bartlett_sphericity(&r, sipp_200k.nrows).unwrap();
+        let paf = efa_from_corr(
+            &r,
+            EfaOptions {
+                n_factors: 3,
+                extraction: ExtractionMethod::Paf,
+                rotation: RotationMethod::Varimax,
+                n_obs: Some(sipp_200k.nrows),
+                ..EfaOptions::default()
+            },
+        )
+        .unwrap();
+        let a = cronbach_alpha_from_cov(&cov, &means, sipp_200k.nrows, 0.95).unwrap();
+        let g = guttman_lambdas_from_cov(&cov).unwrap();
+        let icc = icc_all(&sipp_200k, 0.95).unwrap();
+        s200_kmo = k.overall;
+        s200_alpha_raw = a.raw_alpha;
+        s200_alpha_std = a.standardized_alpha;
+        k.overall
+            + b.chi_square * 1e-6
+            + paf.communalities.iter().sum::<f64>()
+            + a.raw_alpha
+            + a.standardized_alpha
+            + g.lambda_4
+            + g.lambda_6
+            + icc.icc2_1.value
+            + icc.icc3_k.value
+    });
+
+    // W5a: Real SIPP 1991 Tetrachoric correlation matrix (N=9,915, 7 binary indicators, 21 pairs)
+    let w5a = time_kernel(2, 9, || {
+        let res = polychoric_correlation(&sipp_bin_mat, PolychoricOptions::default()).unwrap();
+        let mut sum = 0.0;
+        for i in 0..7 {
+            for j in (i + 1)..7 {
+                sum += res.correlation.get(i, j);
+            }
+        }
+        sum
+    });
+
+    // W5b: Large-scale Olsson (1979) two-step Polychoric correlation matrix (N=2,000, p=50 5-pt Likert, 1,225 pairs)
+    let likert_50 = generate_likert_dataset(2000, 50, 5, 202601);
+    let w5b = time_kernel(2, 9, || {
         let res = polychoric_correlation(&likert_50, PolychoricOptions::default()).unwrap();
         let mut sum = 0.0;
         for i in 0..50 {
@@ -164,10 +394,10 @@ fn main() {
         sum
     });
 
-    // Workload 2: Horn's (1965) Parallel Analysis (N=1000, p=60, 2000 Bartlett-Wishart draws, PCA)
+    // W6: Horn's (1965) Parallel Analysis (N=1,000, p=60, 2,000 Bartlett-Wishart draws, PCA)
     let cont_60 = generate_continuous_dataset(1000, 60, 5, 202602);
     let r_60 = pearson_correlation(&cont_60).unwrap();
-    let w2 = time_kernel(2, 9, || {
+    let w6 = time_kernel(2, 9, || {
         let res = horn_parallel_from_corr(
             &r_60,
             1000,
@@ -185,61 +415,45 @@ fn main() {
             + res.observed_eigenvalues.iter().sum::<f64>()
     });
 
-    // Workload 3: Full EFA Pipeline on N=2000 x p=80 (Pearson + KMO + Bartlett + Velicer MAP + PAF m=5 + Direct Oblimin)
-    let cont_80 = generate_continuous_dataset(2000, 80, 5, 202603);
-    let w3 = time_kernel(2, 9, || {
-        let r = pearson_correlation(&cont_80).unwrap();
-        let k = kmo(&r).unwrap();
-        let b = bartlett_sphericity(&r, cont_80.nrows).unwrap();
-        let map = velicer_map(&r).unwrap();
-        let efa = efa_from_corr(
-            &r,
-            EfaOptions {
-                n_factors: 5,
-                extraction: ExtractionMethod::Paf,
-                rotation: RotationMethod::DirectOblimin { gamma: 0.0 },
-                n_obs: Some(cont_80.nrows),
-                ..EfaOptions::default()
-            },
-        )
-        .unwrap();
-        k.overall
-            + b.chi_square * 1e-6
-            + map.map_squared.iter().take(10).sum::<f64>()
-            + efa.communalities.iter().sum::<f64>()
-            + efa.ss_loadings.iter().sum::<f64>()
-    });
-
-    // Workload 4: Classical Reliability Suite (N=2000, k=20: Cronbach alpha + item-deleted + Feldt CI + exact Guttman lambda_1..6)
-    let cont_20 = generate_continuous_dataset(2000, 20, 2, 202604);
-    let w4 = time_kernel(2, 9, || {
-        let a = cronbach_alpha(&cont_20, 0.95).unwrap();
-        let g = guttman_lambdas(&cont_20).unwrap();
-        let icc = icc_all(&cont_20, 0.95).unwrap();
-        a.raw_alpha
-            + a.feldt_ci_lower
-            + a.feldt_ci_upper
-            + g.lambda_1
-            + g.lambda_2
-            + g.lambda_3
-            + g.lambda_4
-            + g.lambda_5
-            + g.lambda_6
-            + icc.icc2_1.value
-            + icc.icc3_k.value
-    });
-
-    // Also emit reference parity values for exact cross-verification in check.py
-    let _ = Rng::from_seed(1);
     let fmt_runs = |v: &[f64]| -> String {
         let s: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
         format!("[{}]", s.join(", "))
     };
+    let fmt_entry = |t: &BenchTiming| -> String {
+        format!(
+            "{{ \"median_ms\": {:.4}, \"min_ms\": {:.4}, \"max_ms\": {:.4}, \"checksum\": {:.12}, \"runs_ms\": {} }}",
+            t.median_ms, t.min_ms, t.max_ms, t.checksum, fmt_runs(&t.runs_ms)
+        )
+    };
+
     println!(
-        "{{\n  \"polychoric_50x2000\": {{ \"median_ms\": {:.4}, \"min_ms\": {:.4}, \"max_ms\": {:.4}, \"checksum\": {:.12}, \"runs_ms\": {} }},\n  \"parallel_60x1000_2000iter\": {{ \"median_ms\": {:.4}, \"min_ms\": {:.4}, \"max_ms\": {:.4}, \"checksum\": {:.12}, \"runs_ms\": {} }},\n  \"efa_pipeline_80x2000\": {{ \"median_ms\": {:.4}, \"min_ms\": {:.4}, \"max_ms\": {:.4}, \"checksum\": {:.12}, \"runs_ms\": {} }},\n  \"reliability_suite_20x2000\": {{ \"median_ms\": {:.4}, \"min_ms\": {:.4}, \"max_ms\": {:.4}, \"checksum\": {:.12}, \"runs_ms\": {} }}\n}}",
-        w1.median_ms, w1.min_ms, w1.max_ms, w1.checksum, fmt_runs(&w1.runs_ms),
-        w2.median_ms, w2.min_ms, w2.max_ms, w2.checksum, fmt_runs(&w2.runs_ms),
-        w3.median_ms, w3.min_ms, w3.max_ms, w3.checksum, fmt_runs(&w3.runs_ms),
-        w4.median_ms, w4.min_ms, w4.max_ms, w4.checksum, fmt_runs(&w4.runs_ms),
+        "{{\n  \"threads\": {},\n  \"workloads\": {{\n    \"harman74_efa_24x24\": {},\n    \"sipp1991_efa_reliability_9915x14\": {},\n    \"nlsw88_missing_efa_alpha_2246x6\": {},\n    \"sipp1991_scale_200kx14\": {},\n    \"sipp1991_tetrachoric_9915x7\": {},\n    \"polychoric_50x2000\": {},\n    \"parallel_60x1000_2000iter\": {}\n  }},\n  \"parity_scalars\": {{\n    \"harman74_kmo\": {:.15},\n    \"harman74_bartlett_chi2\": {:.15},\n    \"harman74_ml_chi2\": {:.15},\n    \"harman74_ml_sum_uniq\": {:.15},\n    \"harman74_paf_sum_h2\": {:.15},\n    \"sipp1991_kmo\": {:.15},\n    \"sipp1991_bartlett_chi2\": {:.15},\n    \"sipp1991_alpha_raw\": {:.15},\n    \"sipp1991_alpha_std\": {:.15},\n    \"sipp1991_guttman_l4\": {:.15},\n    \"sipp1991_icc2_1\": {:.15},\n    \"nlsw88_n_clean\": {},\n    \"nlsw88_kmo\": {:.15},\n    \"nlsw88_bartlett_chi2\": {:.15},\n    \"nlsw88_alpha_raw\": {:.15},\n    \"nlsw88_alpha_std\": {:.15},\n    \"sipp200k_kmo\": {:.15},\n    \"sipp200k_alpha_raw\": {:.15},\n    \"sipp200k_alpha_std\": {:.15}\n  }}\n}}",
+        num_threads(),
+        fmt_entry(&w1),
+        fmt_entry(&w2),
+        fmt_entry(&w3),
+        fmt_entry(&w4),
+        fmt_entry(&w5a),
+        fmt_entry(&w5b),
+        fmt_entry(&w6),
+        harman_kmo,
+        harman_bart,
+        harman_ml_chi2,
+        harman_ml_sum_u,
+        harman_paf_sum_h2,
+        sipp_kmo,
+        sipp_bart,
+        sipp_alpha_raw,
+        sipp_alpha_std,
+        sipp_l4,
+        sipp_icc2_1,
+        nlsw_n_clean,
+        nlsw_kmo,
+        nlsw_bart,
+        nlsw_alpha_raw,
+        nlsw_alpha_std,
+        s200_kmo,
+        s200_alpha_raw,
+        s200_alpha_std,
     );
 }

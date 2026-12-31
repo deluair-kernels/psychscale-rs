@@ -6,7 +6,11 @@ __pycache__/
 *.o
 *.so
 *.dylib
+*.log
+*.dta
 benchmarks/reference_c
+benchmarks/*.tmp
+benchmarks/bench_sipp_200k.csv
 .status
 .prompt.txt
 .runner.sh
