@@ -1,0 +1,16 @@
+target/
+Cargo.lock
+__pycache__/
+*.pyc
+.DS_Store
+*.o
+*.so
+*.dylib
+benchmarks/reference_c
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE

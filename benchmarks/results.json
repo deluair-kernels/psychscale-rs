@@ -1,0 +1,87 @@
+{
+  "generated_at_utc": "2026-12-31T01:43:19Z",
+  "host": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "cpu": "Apple M4",
+    "cpu_count": 10
+  },
+  "toolchain": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.13.3",
+    "numpy": "2.2.6",
+    "scipy": "1.15.3"
+  },
+  "methodology": "In-process single-threaded kernel timing after warmup (9 timed runs for Rust & Clang -O3 C99; 7 timed runs for NumPy/SciPy); median wall-clock milliseconds reported.",
+  "workloads": {
+    "polychoric_50x2000": {
+      "rust_median_ms": 12.241,
+      "rust_min_ms": 12.2302,
+      "rust_max_ms": 12.4685,
+      "c_o3_median_ms": 34.183,
+      "python_scipy_median_ms": 162.4877,
+      "speedup_vs_c": 2.79,
+      "speedup_vs_python": 13.27,
+      "checksum_rust": 248.614291914686,
+      "checksum_c": 248.614291977324,
+      "checksum_python": 248.61429232503028,
+      "abs_diff_rust_vs_c": 6.263800855776935e-08,
+      "abs_diff_rust_vs_python": 4.103442847736005e-07,
+      "runs_rust": 9,
+      "runs_c": 9,
+      "runs_python": 7
+    },
+    "parallel_60x1000_2000iter": {
+      "rust_median_ms": 235.9103,
+      "rust_min_ms": 234.9787,
+      "rust_max_ms": 237.661,
+      "c_o3_median_ms": 230.829,
+      "python_scipy_median_ms": 240.355,
+      "speedup_vs_c": 0.98,
+      "speedup_vs_python": 1.02,
+      "checksum_rust": 180.950531594699,
+      "checksum_c": 180.950531594699,
+      "checksum_python": 180.94788159288356,
+      "abs_diff_rust_vs_c": 0.0,
+      "abs_diff_rust_vs_python": 0.0026500018154251848,
+      "runs_rust": 9,
+      "runs_c": 9,
+      "runs_python": 7
+    },
+    "efa_pipeline_80x2000": {
+      "rust_median_ms": 6.7513,
+      "rust_min_ms": 6.7468,
+      "rust_max_ms": 6.758,
+      "c_o3_median_ms": 7.3,
+      "python_scipy_median_ms": 4.3453,
+      "speedup_vs_c": 1.08,
+      "speedup_vs_python": 0.64,
+      "checksum_rust": 84.086793054825,
+      "checksum_c": 84.086793054825,
+      "checksum_python": 84.08679305482512,
+      "abs_diff_rust_vs_c": 0.0,
+      "abs_diff_rust_vs_python": 1.2789769243681803e-13,
+      "runs_rust": 9,
+      "runs_c": 9,
+      "runs_python": 7
+    },
+    "reliability_suite_20x2000": {
+      "rust_median_ms": 2.462,
+      "rust_min_ms": 2.4597,
+      "rust_max_ms": 2.4685,
+      "c_o3_median_ms": 3.015,
+      "python_scipy_median_ms": 257.5651,
+      "speedup_vs_c": 1.22,
+      "speedup_vs_python": 104.62,
+      "checksum_rust": 9.403631788242,
+      "checksum_c": 9.403631788242,
+      "checksum_python": 9.403631788241555,
+      "abs_diff_rust_vs_c": 0.0,
+      "abs_diff_rust_vs_python": 4.4586556668946287e-13,
+      "runs_rust": 9,
+      "runs_c": 9,
+      "runs_python": 7
+    }
+  }
+}

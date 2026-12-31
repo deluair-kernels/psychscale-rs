@@ -1,0 +1,19 @@
+[package]
+name = "psychscale-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI and in-process benchmark runner for psychscale-rs"
+
+[[bin]]
+name = "psychscale"
+path = "src/main.rs"
+
+[[bin]]
+name = "psychscale-bench"
+path = "src/bench.rs"
+
+[dependencies]
+psychscale-core = { path = "../psychscale-core" }
